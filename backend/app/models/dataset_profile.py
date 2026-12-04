@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Float, JSON
+
+from sqlalchemy import JSON, Column, DateTime, Float, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -36,8 +37,12 @@ class DatasetProfile(Base):
 
     # Frequently queried profiling metrics stored as separate columns
     quality_score = Column(Float, nullable=False, default=100.0)
-    quality_level = Column(String, nullable=False, default="Excellent")  # Excellent, Good, Fair, Poor
-    recommended_task = Column(String, nullable=False)  # Classification, Regression, Clustering, Time Series
+    quality_level = Column(
+        String, nullable=False, default="Excellent"
+    )  # Excellent, Good, Fair, Poor
+    recommended_task = Column(
+        String, nullable=False
+    )  # Classification, Regression, Clustering, Time Series
     recommended_target = Column(String, nullable=True)  # detected target column (nullable)
     row_count = Column(Integer, nullable=False, default=0)
     column_count = Column(Integer, nullable=False, default=0)

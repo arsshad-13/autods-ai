@@ -5,10 +5,9 @@ from uuid import UUID
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.inference_log import InferenceLog
-from app.models.dataset import Dataset
-from app.models.trained_model import TrainedModel
 from app.schemas.inference_history import (
     InferenceHistoryDetail,
     InferenceHistoryItem,
@@ -124,20 +123,16 @@ async def get_inference_history(
     # Paginated records — eager-load related dataset/model for UUID/name
     records_stmt = (
         select(InferenceLog)
+        .options(selectinload(InferenceLog.dataset), selectinload(InferenceLog.model))
         .where(InferenceLog.user_id == user_id)
-        .order_by(InferenceLog.created_at.desc())
+        .order_by(InferenceLog.created_at.desc(), InferenceLog.id.desc())
         .offset(offset)
         .limit(page_size)
     )
     result = await db.execute(records_stmt)
     logs = result.scalars().all()
 
-    # Eagerly load relationships that are lazily declared
-    items = []
-    for log in logs:
-        # Access dataset/model via already-loaded relationship or explicit fetch
-        await db.refresh(log, ["dataset", "model"])
-        items.append(_build_item(log))
+    items = [_build_item(log) for log in logs]
 
     return InferenceHistoryPaginated(
         records=items,

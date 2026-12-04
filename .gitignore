@@ -6,6 +6,10 @@ backend/__pycache__/
 backend/**/*.pyc
 backend/.pytest_cache/
 backend/.mypy_cache/
+backend/.ruff_cache/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
 
 # -----------------------------
 # Environment Variables
@@ -45,9 +49,28 @@ build/
 *.log
 
 # -----------------------------
-# Coverage
+# Coverage & Generated Test Artifacts
 # -----------------------------
 coverage/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+junit*.xml
+pytest_output.txt
+verify_*.log
+
+# -----------------------------
+# Model Artifacts
+# -----------------------------
+*.joblib
+*.pkl
+backend/storage/uploads/models/
+backend/storage/models/
+backend/storage/mlflow-artifacts/*
+!backend/storage/mlflow-artifacts/.gitkeep
+mlruns/
+mlartifacts/
 
 # -----------------------------
 # Database
@@ -77,3 +100,15 @@ backend/storage/uploads/*
 
 # TypeScript build cache
 *.tsbuildinfo
+
+# Local runtime logs and disposable smoke-test datasets
+# (Keep permanent test fixtures under backend/tests/fixtures/ tracked)
+*_logs.txt
+classification_test.csv
+smoke_*.csv
+smoke_*.xlsx
+*_smoke_test*.csv
+temp_*.csv
+tmp_*.csv
+!backend/tests/fixtures/
+!backend/tests/fixtures/**

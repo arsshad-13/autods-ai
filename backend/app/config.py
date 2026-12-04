@@ -1,4 +1,5 @@
 from functools import lru_cache
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +20,16 @@ class Settings(BaseSettings):
     # Upload Settings
     UPLOAD_DIR: str = "storage/uploads"
     MAX_UPLOAD_SIZE_MB: int = 100
+
+    # MLflow Settings (Phase 8)
+    MLFLOW_ENABLED: bool = False
+    MLFLOW_TRACKING_URI: str = "http://127.0.0.1:5000"
+    MLFLOW_TRACKING_PORT: int = 5000
+    MLFLOW_BACKEND_STORE_URI: str = ""
+    MLFLOW_EXPERIMENT_PREFIX: str = "autods"
+    MLFLOW_ARTIFACT_ROOT: str = "storage/mlflow-artifacts"
+    MLFLOW_REQUEST_TIMEOUT_SECONDS: float = 3.0
+    APP_VERSION: str = "0.1.0"
 
     model_config = SettingsConfigDict(
         env_file=".env",

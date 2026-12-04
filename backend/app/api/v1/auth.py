@@ -1,14 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
 from jose import JWTError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_current_active_user
-from app.core.security import decode_token, create_access_token
+from app.core.security import create_access_token, decode_token
 from app.database import get_db
 from app.models.user import User
 from app.schemas.auth import LoginRequest, RefreshRequest, TokenResponse
 from app.schemas.user import UserCreate, UserResponse
-from app.services.auth_service import authenticate_user, register_user, get_user_by_uuid
+from app.services.auth_service import authenticate_user, get_user_by_uuid, register_user
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 

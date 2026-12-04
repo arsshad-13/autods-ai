@@ -95,12 +95,11 @@ export default function DatasetProfilePage() {
     };
   }, [uuid]);
 
+  const datasetStatus = dataset?.status;
+
   // Effect 2: Status polling when profiling is active
   useEffect(() => {
-    if (!uuid || !dataset) return;
-
-    const status = dataset.status;
-    if (status !== 'pending' && status !== 'profiling') {
+    if (!uuid || (datasetStatus !== 'pending' && datasetStatus !== 'profiling')) {
       return;
     }
 
@@ -110,23 +109,28 @@ export default function DatasetProfilePage() {
       try {
         const ds = await getDataset(uuid);
         if (!active) return;
-        setDataset(ds);
 
         if (ds.status === 'completed') {
           const prof = await getDatasetProfile(uuid);
           if (!active) return;
+          clearInterval(interval);
           setProfile(prof);
+          setDataset(ds);
           setIsProfiling(false);
           toast.dismiss();
           toast.success('Dataset analyzed successfully.', {
             className: 'bg-emerald-600 text-white font-medium border-emerald-700'
           });
         } else if (ds.status === 'failed') {
+          clearInterval(interval);
+          setDataset(ds);
           setIsProfiling(false);
           toast.dismiss();
           toast.error('Dataset analysis failed.', {
             className: 'bg-destructive text-destructive-foreground font-medium border-destructive'
           });
+        } else {
+          setDataset(ds);
         }
       } catch (err) {
         console.error("Error polling profiling status:", err);
@@ -140,7 +144,7 @@ export default function DatasetProfilePage() {
       active = false;
       clearInterval(interval);
     };
-  }, [uuid, dataset?.status]);
+  }, [uuid, datasetStatus]);
 
   const handleAnalyze = async () => {
     setIsProfiling(true);
@@ -318,7 +322,7 @@ export default function DatasetProfilePage() {
             <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
             <h3 className="text-xl font-bold text-destructive">Profiling Failed</h3>
             <p className="text-sm font-semibold text-muted-foreground mt-2">
-              We couldn't analyze this dataset.
+              We couldn&apos;t analyze this dataset.
             </p>
 
             {dataset.error_message && (
@@ -356,7 +360,7 @@ export default function DatasetProfilePage() {
             </div>
             <h3 className="text-2xl font-bold tracking-tight mb-2">Dataset Not Yet Analyzed</h3>
             <p className="text-sm text-muted-foreground max-w-md mb-8">
-              Your dataset has been uploaded successfully, but it hasn't been analyzed yet.
+              Your dataset has been uploaded successfully, but it hasn&apos;t been analyzed yet.
               Run dataset profiling to generate quality metrics, statistics, preprocessing insights, and machine learning recommendations.
             </p>
 

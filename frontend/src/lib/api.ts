@@ -1,6 +1,6 @@
 import axios from 'axios';
 import { useAuthStore } from './store';
-import { HealthResponse, Dataset, DatasetListResponse, DatasetProfile, DatasetPreprocessingResponse, ModelTrainingStartResponse, ModelTrainingStatusResponse, TrainedModel } from '@/types/api';
+import { HealthResponse, Dataset, DatasetListResponse, DatasetProfile, DatasetPreprocessingResponse, ModelTrainingStartResponse, ModelTrainingStatusResponse, TrainedModel, TuningProgressResponse } from '@/types/api';
 
 export class ApiError extends Error {
   constructor(message: string) {
@@ -300,7 +300,7 @@ export async function tuneModel(
   datasetUuid: string,
   modelUuid: string,
   nTrials: number = 30,
-): Promise<{ model_uuid: string; tuning_status: string; message: string }> {
+): Promise<{ model_uuid: string; dataset_uuid: string; algorithm: string; tuning_status: string; n_trials: number; message: string }> {
   try {
     const res = await api.post(
       `/api/v1/datasets/${datasetUuid}/models/${modelUuid}/tune`,
@@ -310,6 +310,208 @@ export async function tuneModel(
   } catch (error: any) {
     throw new ApiError(
       error.response?.data?.detail || 'Failed to start hyperparameter tuning',
+    );
+  }
+}
+
+export async function getTuningProgress(
+  datasetUuid: string,
+  modelUuid: string,
+): Promise<TuningProgressResponse> {
+  try {
+    const res = await api.get(
+      `/api/v1/datasets/${datasetUuid}/models/${modelUuid}/tune/progress`,
+      {
+        headers: {
+          'Cache-Control': 'no-cache',
+          'Pragma': 'no-cache',
+          'Expires': '0',
+        },
+      },
+    );
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to retrieve tuning progress',
+    );
+  }
+}
+
+// Phase 8 — MLflow Experiment Tracking & Model Registry API
+export async function listExperiments(): Promise<
+  import('@/types/api').ExperimentListResponse
+> {
+  try {
+    const res = await api.get('/api/v1/experiments', {
+      headers: {
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache',
+      },
+    });
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to retrieve MLflow experiments',
+    );
+  }
+}
+
+export async function getExperiment(
+  experimentId: string,
+): Promise<import('@/types/api').ExperimentSummary> {
+  try {
+    const res = await api.get(`/api/v1/experiments/${experimentId}`);
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to retrieve MLflow experiment',
+    );
+  }
+}
+
+export async function listExperimentRuns(
+  experimentId: string,
+  params?: {
+    page?: number;
+    page_size?: number;
+    include_trials?: boolean;
+    dataset_uuid?: string;
+    algorithm?: string;
+  },
+): Promise<import('@/types/api').ExperimentRunListResponse> {
+  try {
+    const res = await api.get(`/api/v1/experiments/${experimentId}/runs`, {
+      params,
+      headers: {
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache',
+      },
+    });
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to retrieve experiment runs',
+    );
+  }
+}
+
+export async function getExperimentRunDetail(
+  runId: string,
+): Promise<import('@/types/api').ExperimentRunDetail> {
+  try {
+    const res = await api.get(`/api/v1/experiments/runs/${runId}`, {
+      headers: {
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache',
+      },
+    });
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to retrieve run details',
+    );
+  }
+}
+
+export async function listRegisteredModels(): Promise<
+  import('@/types/api').RegisteredModelListResponse
+> {
+  try {
+    const res = await api.get('/api/v1/registry/models', {
+      headers: {
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache',
+      },
+    });
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to retrieve registered models',
+    );
+  }
+}
+
+export async function getRegisteredModelDetail(
+  modelName: string,
+): Promise<import('@/types/api').RegisteredModelDetail> {
+  try {
+    const res = await api.get(
+      `/api/v1/registry/models/${encodeURIComponent(modelName)}`,
+      {
+        headers: {
+          'Cache-Control': 'no-cache',
+          'Pragma': 'no-cache',
+        },
+      },
+    );
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to retrieve model registry details',
+    );
+  }
+}
+
+export async function getRegisteredModelVersions(
+  modelName: string,
+): Promise<import('@/types/api').ModelVersionListResponse> {
+  try {
+    const res = await api.get(
+      `/api/v1/registry/models/${encodeURIComponent(modelName)}/versions`,
+    );
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to retrieve model versions',
+    );
+  }
+}
+
+export async function registerModelVersion(
+  modelUuid: string,
+): Promise<import('@/types/api').RegisteredModelDetail> {
+  try {
+    const res = await api.post('/api/v1/registry/models/register', {
+      model_uuid: modelUuid,
+    });
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to register model in MLflow',
+    );
+  }
+}
+
+export async function assignModelAlias(
+  modelName: string,
+  version: string,
+  alias: string,
+): Promise<import('@/types/api').AliasActionResponse> {
+  try {
+    const res = await api.post(
+      `/api/v1/registry/models/${encodeURIComponent(modelName)}/versions/${encodeURIComponent(version)}/aliases/${encodeURIComponent(alias)}`,
+    );
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to assign model alias',
+    );
+  }
+}
+
+export async function deleteModelAlias(
+  modelName: string,
+  version: string,
+  alias: string,
+): Promise<import('@/types/api').AliasActionResponse> {
+  try {
+    const res = await api.delete(
+      `/api/v1/registry/models/${encodeURIComponent(modelName)}/versions/${encodeURIComponent(version)}/aliases/${encodeURIComponent(alias)}`,
+    );
+    return res.data;
+  } catch (error: any) {
+    throw new ApiError(
+      error.response?.data?.detail || 'Failed to remove model alias',
     );
   }
 }

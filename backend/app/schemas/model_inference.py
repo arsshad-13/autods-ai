@@ -1,9 +1,13 @@
-from typing import Any, Dict, Optional, List
-from uuid import UUID
+from typing import Any, Dict, List, Optional
+
 from pydantic import BaseModel, Field
 
+
 class PredictionRequest(BaseModel):
-    features: Dict[str, Any] = Field(..., description="Dictionary of feature names and values matching the model's schema.")
+    features: Dict[str, Any] = Field(
+        ...,
+        description="Dictionary of feature names and values matching the model's schema.",
+    )
 
 class PredictionResponse(BaseModel):
     dataset_uuid: str
@@ -14,7 +18,10 @@ class PredictionResponse(BaseModel):
     probabilities: Optional[Dict[str, float]] = None
 
 class BatchPredictionRequest(BaseModel):
-    rows: List[Dict[str, Any]] = Field(..., description="List of dictionaries of feature names and values matching the model's schema.")
+    rows: List[Dict[str, Any]] = Field(
+        ...,
+        description="List of dictionaries of feature names and values matching the model's schema.",
+    )
 
 class BatchPredictionRowResponse(BaseModel):
     row_index: int

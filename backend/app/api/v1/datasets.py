@@ -1,15 +1,52 @@
+import logging
+from pathlib import Path
+from typing import List
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile, status, BackgroundTasks, HTTPException
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_current_active_user
 from app.database import get_db
+from app.models.dataset_profile import DatasetProfile
 from app.models.user import User
 from app.schemas.dataset import DatasetListResponse, DatasetResponse
+from app.schemas.dataset_preprocessing import (
+    ApplyPreprocessingRequest,
+    DatasetPreprocessingResponse,
+)
 from app.schemas.dataset_profile import DatasetProfileResponse
-from app.services import dataset_service
+from app.schemas.model_inference import (
+    BatchPredictionRequest,
+    BatchPredictionResponse,
+    PredictionRequest,
+    PredictionResponse,
+)
+from app.schemas.trained_model import (
+    ModelTrainingStatusResponse,
+    TrainedModelResponse,
+)
+from app.schemas.tuning import TuneRequest, TuneStatusResponse, TuningProgressResponse
+from app.services import (
+    dataset_service,
+    model_inference_service,
+    model_training_service,
+    preprocessing_service,
+)
+from app.services import tuning_service as _tuning_service
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/datasets", tags=["datasets"])
 
 
@@ -184,9 +221,6 @@ async def get_dataset_profile(
     )
 
     # 2. Query profile
-    from sqlalchemy import select
-    from app.models.dataset_profile import DatasetProfile
-
     stmt = select(DatasetProfile).where(DatasetProfile.dataset_id == dataset.id)
     result = await db.execute(stmt)
     profile = result.scalar_one_or_none()
@@ -198,12 +232,6 @@ async def get_dataset_profile(
         )
 
     return DatasetProfileResponse.model_validate(profile)
-
-
-from app.schemas.dataset_preprocessing import DatasetPreprocessingResponse, ApplyPreprocessingRequest
-from app.services import preprocessing_service
-from fastapi.responses import FileResponse
-from pathlib import Path
 
 
 @router.post(
@@ -298,10 +326,6 @@ async def download_cleaned_dataset(
         filename=Path(plan.clean_dataset_path).name,
         media_type="application/octet-stream"
     )
-
-from app.schemas.trained_model import TrainedModelResponse, ModelTrainingStartResponse, ModelTrainingStatusResponse
-from app.services import model_training_service
-from typing import List
 
 
 @router.post(
@@ -429,9 +453,6 @@ async def get_model(
     return TrainedModelResponse.model_validate(model)
 
 
-from app.schemas.model_inference import PredictionRequest, PredictionResponse, BatchPredictionRequest, BatchPredictionResponse
-from app.services import model_inference_service
-
 @router.post(
     "/{dataset_uuid}/models/{model_uuid}/predict",
     response_model=PredictionResponse,
@@ -485,9 +506,6 @@ async def predict_model_batch(
 # Phase 7 — Optuna Hyperparameter Tuning endpoints
 # ---------------------------------------------------------------------------
 
-from app.services import tuning_service as _tuning_service
-from app.schemas.tuning import TuneRequest, TuneStatusResponse
-
 
 @router.post(
     "/{dataset_uuid}/models/{model_uuid}/tune",
@@ -510,8 +528,8 @@ async def tune_model(
     - Verifies dataset and model ownership.
     - Prevents concurrent tuning of the same model.
     - Returns 202 immediately; tuning runs as a FastAPI BackgroundTask.
-    - Poll GET /{dataset_uuid}/models/{model_uuid} and inspect
-      metadata_info.tuning_status for progress.
+    - Poll GET /{dataset_uuid}/models/{model_uuid} or
+      GET /{dataset_uuid}/models/{model_uuid}/tune/progress for live progress.
 
     tuning_status values: QUEUED | RUNNING | COMPLETED | FAILED
     """
@@ -522,21 +540,38 @@ async def tune_model(
         db=db,
     )
 
+    effective_n_trials = _tuning_service.get_effective_n_trials(
+        str(model.algorithm),
+        request.n_trials,
+    )
+
     # Mark as QUEUED synchronously so subsequent poll calls see it immediately
-    meta = dict(model.metadata_info or {})
-    meta["tuning_status"] = "QUEUED"
-    meta["tuning_n_trials"] = request.n_trials
-    model.metadata_info = meta
+    model.metadata_info = _tuning_service.build_initial_tuning_metadata(
+        existing_meta=dict(model.metadata_info or {}),
+        algorithm=str(model.algorithm),
+        n_trials=effective_n_trials,
+        status="QUEUED",
+    )
     db.add(model)
     await db.commit()
     await db.refresh(model)
+
+    logger.info(
+        "Tuning job created: model_uuid=%s dataset_uuid=%s user_id=%d "
+        "algorithm=%s n_trials=%d",
+        model_uuid,
+        dataset_uuid,
+        current_user.id,
+        model.algorithm,
+        effective_n_trials,
+    )
 
     background_tasks.add_task(
         _tuning_service.run_tuning,
         dataset_uuid=str(dataset_uuid),
         model_uuid=str(model_uuid),
         user_id=current_user.id,
-        n_trials=request.n_trials,
+        n_trials=effective_n_trials,
     )
 
     return TuneStatusResponse(
@@ -544,10 +579,32 @@ async def tune_model(
         dataset_uuid=str(dataset_uuid),
         algorithm=model.algorithm,
         tuning_status="QUEUED",
-        n_trials=request.n_trials,
+        n_trials=effective_n_trials,
         message=(
             f"Hyperparameter tuning queued for '{model.algorithm}' with "
-            f"{request.n_trials} trials. "
+            f"{effective_n_trials} trials. "
             "Poll GET /datasets/{dataset_uuid}/models/{model_uuid} for status."
         ),
+    )
+
+
+@router.get(
+    "/{dataset_uuid}/models/{model_uuid}/tune/progress",
+    response_model=TuningProgressResponse,
+    summary="Get live Optuna hyperparameter tuning progress for a trained model",
+)
+async def get_tuning_progress(
+    dataset_uuid: UUID,
+    model_uuid: UUID,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> TuningProgressResponse:
+    """
+    Return the persisted Optuna tuning progress and trial counters for a model.
+    """
+    return await _tuning_service.get_tuning_progress(
+        dataset_uuid=dataset_uuid,
+        model_uuid=model_uuid,
+        user_id=current_user.id,
+        db=db,
     )

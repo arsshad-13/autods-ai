@@ -1,22 +1,23 @@
-import os
-import joblib
-import pandas as pd
-import numpy as np
 import logging
+import os
+from typing import Any
 from uuid import UUID
-from typing import Any, Dict
+
+import joblib
+import numpy as np
+import pandas as pd
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.model_training_service import get_model
 from app.schemas.model_inference import (
+    BatchPredictionRequest,
+    BatchPredictionResponse,
+    BatchPredictionRowResponse,
     PredictionRequest,
     PredictionResponse,
-    BatchPredictionRequest,
-    BatchPredictionRowResponse,
-    BatchPredictionResponse,
 )
 from app.services import inference_history_service
+from app.services.model_training_service import get_model
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,7 @@ async def predict(
         # Create a single-row DataFrame
         df_input = pd.DataFrame([{f: input_features[f] for f in expected_features}])
         
-        # Ensure correct datatypes (force numeric since categorical features were dropped during training)
+        # Ensure numeric dtypes (categorical features were dropped during training)
         df_input = df_input.apply(pd.to_numeric, errors='raise')
     except Exception as e:
         raise HTTPException(
@@ -127,7 +128,11 @@ async def predict(
         if hasattr(pipeline, "predict_proba"):
             try:
                 probas = pipeline.predict_proba(df_input)[0]
-                if target_mapping and hasattr(pipeline, "classes_") and len(probas) == len(target_mapping):
+                if (
+                    target_mapping
+                    and hasattr(pipeline, "classes_")
+                    and len(probas) == len(target_mapping)
+                ):
                     # We have mapping for all classes
                     classes = pipeline.classes_
                     probabilities = {}
@@ -136,7 +141,10 @@ async def predict(
                         probabilities[label] = float(prob)
                 elif hasattr(pipeline, "classes_"):
                     # No mapping, just return class indices
-                    probabilities = {str(cls_idx): float(prob) for cls_idx, prob in zip(pipeline.classes_, probas)}
+                    probabilities = {
+                        str(cls_idx): float(prob)
+                        for cls_idx, prob in zip(pipeline.classes_, probas)
+                    }
             except Exception as e:
                 logger.warning(f"Failed to extract probabilities: {e}")
                 pass
@@ -206,16 +214,17 @@ async def predict_batch(
         )
         
     # Check for missing required features across all rows
-    # We can do this efficiently by looking at the keys of the first row if we assume homogeneous rows,
-    # or by converting to a DataFrame and checking columns.
-    df_raw = pd.DataFrame(request.rows)
-    missing_features = [f for f in expected_features if f not in df_raw.columns]
-    
+    missing_features = [
+        f for f in expected_features if any(f not in row for row in request.rows)
+    ]
+
     if missing_features:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Missing required features: {missing_features}"
         )
+
+    df_raw = pd.DataFrame(request.rows)
         
     # Construct DataFrame in the exact expected order
     try:
@@ -274,14 +283,21 @@ async def predict_batch(
                 
             if all_probas is not None:
                 row_probas = all_probas[i]
-                if target_mapping and hasattr(pipeline, "classes_") and len(row_probas) == len(target_mapping):
+                if (
+                    target_mapping
+                    and hasattr(pipeline, "classes_")
+                    and len(row_probas) == len(target_mapping)
+                ):
                     classes = pipeline.classes_
                     probabilities = {}
                     for cls_idx, prob in zip(classes, row_probas):
                         label = target_mapping.get(str(cls_idx), str(cls_idx))
                         probabilities[label] = float(prob)
                 elif hasattr(pipeline, "classes_"):
-                    probabilities = {str(cls_idx): float(prob) for cls_idx, prob in zip(pipeline.classes_, row_probas)}
+                    probabilities = {
+                        str(cls_idx): float(prob)
+                        for cls_idx, prob in zip(pipeline.classes_, row_probas)
+                    }
                     
         response_rows.append(BatchPredictionRowResponse(
             row_index=i,

@@ -1,13 +1,14 @@
 import logging
-import os
 import math
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
-import pandas as pd
+
 import numpy as np
-from sqlalchemy.ext.asyncio import AsyncSession
+import pandas as pd
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dataset import Dataset
 from app.models.dataset_profile import DatasetProfile
@@ -130,10 +131,12 @@ class MlRecommendationEngine:
         if num_rows == 0 or len(df.columns) == 0:
             return "Clustering", None, 0.0, {"explanation": "Empty dataset"}
 
-        target_candidates = []
+        score_map: Dict[str, float] = {}
+        target_candidates: List[Tuple[str, float]] = []
 
         for idx, col in enumerate(df.columns):
             col_lower = col.lower()
+            tokens = [t for t in re.split(r"[^a-z0-9]+", col_lower) if t]
             score_col = 0.0
 
             # Heuristic 1: Is it the last column?
@@ -143,35 +146,85 @@ class MlRecommendationEngine:
             # Heuristic 2: Target keyword naming
             target_keywords = [
                 "target", "label", "class", "outcome", "status", "churn",
-                "survived", "price", "revenue", "y", "clicked", "output",
+                "survived", "price", "revenue", "clicked", "output",
                 "pred", "sale", "default", "rating"
             ]
-            if any(k == col_lower or f"_{k}" in col_lower or f"{k}_" in col_lower for k in target_keywords):
-                score_col += 0.5
-            elif col_lower == "y":
+            has_target_keyword = False
+            if col_lower == "y":
                 score_col += 0.6
+                has_target_keyword = True
+            elif (
+                any(
+                    k == col_lower or f"_{k}" in col_lower or f"{k}_" in col_lower
+                    for k in target_keywords
+                )
+                or "y" in tokens
+            ):
+                score_col += 0.5
+                has_target_keyword = True
 
             # Heuristic 3: Penalize ID-like columns
             id_keywords = [
                 "id", "uuid", "index", "row", "key", "user_id", "session_id",
                 "customer_id", "transaction_id", "file_name", "filename"
             ]
-            if col_lower in id_keywords or col_lower.endswith("_id") or col_lower.startswith("id_") or col_lower.endswith("id"):
+            if (
+                col_lower in id_keywords
+                or col_lower.endswith("_id")
+                or col_lower.startswith("id_")
+                or col_lower.endswith("id")
+                or col_lower.endswith("_uuid")
+                or col_lower.startswith("uuid_")
+            ):
                 score_col -= 0.8
 
-            # Heuristic 4: Exclude continuous/constant unique values
-            nunique = df[col].nunique()
-            if nunique <= 1 or nunique == num_rows:
+            # Heuristic 4: Penalize constant values, high-cardinality categoricals, and
+            # monotonic integer IDs, while preserving continuous numeric regression targets.
+            non_na = df[col].dropna()
+            non_na_count = len(non_na)
+            nunique = int(non_na.nunique())
+
+            is_boolean_col = col in boolean_cols or bool(
+                pd.api.types.is_bool_dtype(df[col])
+            )
+            is_datetime_col = col in datetime_cols or bool(
+                pd.api.types.is_datetime64_any_dtype(df[col])
+            )
+            is_numeric_col = (
+                not is_boolean_col
+                and not is_datetime_col
+                and (col in numeric_cols or bool(pd.api.types.is_numeric_dtype(df[col])))
+            )
+
+            if nunique <= 1:
                 score_col -= 0.9
+            elif not is_numeric_col and not is_boolean_col and not is_datetime_col:
+                unique_ratio = nunique / non_na_count if non_na_count > 0 else 0.0
+                if (non_na_count > 2 and nunique == non_na_count) or (
+                    nunique > 15 and unique_ratio > 0.8
+                ):
+                    score_col -= 0.9
+            elif is_numeric_col and not has_target_keyword:
+                # Penalize unnamed strictly consecutive integer sequences (e.g., 1, 2, 3, ..., N)
+                if (
+                    non_na_count >= 10
+                    and nunique == non_na_count
+                    and pd.api.types.is_integer_dtype(non_na)
+                    and non_na.is_monotonic_increasing
+                    and bool((non_na.diff().dropna() == 1).all())
+                ):
+                    score_col -= 0.9
 
             # Heuristic 5: Exclude datetime columns
             if col in datetime_cols:
                 score_col -= 0.5
 
+            score_map[col] = score_col
             target_candidates.append((col, score_col))
 
         # Sort and select best candidate
-        best_col, raw_score = max(target_candidates, key=lambda x: x[1])
+        best_col_candidate, raw_score = max(target_candidates, key=lambda x: x[1])
+        best_col: str | None = best_col_candidate
 
         # Map raw heuristic score (roughly -1.7 to 1.4) to confidence percentage
         confidence = max(10.0, min(99.0, float((raw_score + 1.0) / 2.2 * 100.0)))
@@ -221,13 +274,15 @@ class MlRecommendationEngine:
 
         if is_forecasting:
             recommended_task = "Forecasting"
-            best_col = numeric_cols[0]
+            best_col = max(numeric_cols, key=lambda c: score_map.get(c, 0.0))
             confidence = heuristic_confidence
-        elif has_reliable_target:
+        elif has_reliable_target and best_col is not None:
             target_series = df[best_col].dropna()
             nunique_target = target_series.nunique()
             if pd.api.types.is_numeric_dtype(df[best_col]):
-                if nunique_target <= 15 or (nunique_target < 0.05 * len(df) and nunique_target < 50):
+                if nunique_target <= 15 or (
+                    nunique_target < 0.05 * len(df) and nunique_target < 50
+                ):
                     recommended_task = "Classification"
                 else:
                     recommended_task = "Regression"
@@ -242,19 +297,40 @@ class MlRecommendationEngine:
 
         reasons = []
         if recommended_task == "Forecasting":
-            reasons.append("Detected a datetime index and numeric measurement suitable for time series forecasting.")
+            reasons.append(
+                "Detected a datetime index and numeric measurement suitable for "
+                "time series forecasting."
+            )
             if best_col:
-                reasons.append(f"Target column '{best_col}' identified with confidence score of {confidence:.1f}%.")
+                reasons.append(
+                    f"Target column '{best_col}' identified with confidence score of "
+                    f"{confidence:.1f}%."
+                )
         elif recommended_task == "Regression":
-            reasons.append("Recommended task is 'Regression' because a continuous numeric target was detected.")
+            reasons.append(
+                "Recommended task is 'Regression' because a continuous numeric target "
+                "was detected."
+            )
             if best_col:
-                reasons.append(f"Target column '{best_col}' identified with confidence score of {confidence:.1f}%.")
+                reasons.append(
+                    f"Target column '{best_col}' identified with confidence score of "
+                    f"{confidence:.1f}%."
+                )
         elif recommended_task == "Classification":
-            reasons.append("Recommended task is 'Classification' because a categorical or discrete target was detected.")
+            reasons.append(
+                "Recommended task is 'Classification' because a categorical or discrete "
+                "target was detected."
+            )
             if best_col:
-                reasons.append(f"Target column '{best_col}' identified with confidence score of {confidence:.1f}%.")
+                reasons.append(
+                    f"Target column '{best_col}' identified with confidence score of "
+                    f"{confidence:.1f}%."
+                )
         elif recommended_task == "Unsupervised":
-            reasons.append("Recommended task is 'Unsupervised' because no obvious supervised target was identified; clustering or dimensionality reduction is appropriate.")
+            reasons.append(
+                "Recommended task is 'Unsupervised' because no obvious supervised target was "
+                "identified; clustering or dimensionality reduction is appropriate."
+            )
 
         explanation = {
             "inferred_target": best_col,
@@ -325,7 +401,7 @@ def analyze_csv(filepath: str) -> Dict[str, Any]:
             elif "xlrd" in err_str:
                 raise ValueError("Excel engine (xlrd) is missing.")
             else:
-                raise ValueError(f"Unable to read Excel workbook.")
+                raise ValueError("Unable to read Excel workbook.")
     else:
         logger.info("Loading CSV file: %s", filepath)
         df = None
@@ -395,7 +471,9 @@ def analyze_csv(filepath: str) -> Dict[str, Any]:
                 # Fallback boolean inferring
                 unique_vals = df[col].dropna().unique()
                 unique_vals_str = {str(x).strip().lower() for x in unique_vals}
-                if len(unique_vals_str) <= 2 and unique_vals_str.issubset({"true", "false", "yes", "no", "t", "f", "1", "0"}):
+                if len(unique_vals_str) <= 2 and unique_vals_str.issubset(
+                    {"true", "false", "yes", "no", "t", "f", "1", "0"}
+                ):
                     boolean_cols.append(col)
                 else:
                     categorical_cols.append(col)
@@ -408,7 +486,10 @@ def analyze_csv(filepath: str) -> Dict[str, Any]:
     total_missing_pct = (total_missing / total_elements * 100.0) if total_elements > 0 else 0.0
 
     missing_info = {
-        "columns": {col: {"count": int(missing_counts[col]), "percentage": float(missing_pcts[col])} for col in df.columns},
+        "columns": {
+            col: {"count": int(missing_counts[col]), "percentage": float(missing_pcts[col])}
+            for col in df.columns
+        },
         "total_missing_count": total_missing,
         "total_missing_percentage": float(total_missing_pct),
     }
@@ -491,12 +572,14 @@ def analyze_csv(filepath: str) -> Dict[str, Any]:
     }
 
     # 7. ML Recommendations
-    rec_task, rec_target, confidence, rec_explanation = MlRecommendationEngine.infer_task_and_target(
-        df=df,
-        numeric_cols=numeric_cols,
-        categorical_cols=categorical_cols,
-        boolean_cols=boolean_cols,
-        datetime_cols=datetime_cols,
+    rec_task, rec_target, confidence, rec_explanation = (
+        MlRecommendationEngine.infer_task_and_target(
+            df=df,
+            numeric_cols=numeric_cols,
+            categorical_cols=categorical_cols,
+            boolean_cols=boolean_cols,
+            datetime_cols=datetime_cols,
+        )
     )
     ml_recommendation = {
         "recommended_task": rec_task,
@@ -557,7 +640,7 @@ async def profile_dataset(dataset_id: int, file_path: str, db: AsyncSession) -> 
         if not path.exists():
             raise FileNotFoundError(f"File not found on disk: {file_path}")
 
-        # Run profiling analysis (CPU bound, but run inside threadpool/process by caller or direct execution)
+        # Run profiling analysis (CPU bound, runs in threadpool/process or directly)
         # Note: If called in FastAPI background tasks, it runs in a threadpool automatically.
         profile_results = analyze_csv(str(path))
 
@@ -627,12 +710,17 @@ async def profile_dataset(dataset_id: int, file_path: str, db: AsyncSession) -> 
             error_msg = f"ParserError: {err_str}"
         elif "ValueError" in err_type and "Worksheet" in err_str:
             error_msg = err_str # e.g. "Worksheet named 'Sheet1' not found"
-        elif "BadZipFile" in err_type or "InvalidFileException" in err_type or "xlsx" in err_str.lower() or "excel" in err_str.lower():
+        elif (
+            "BadZipFile" in err_type
+            or "InvalidFileException" in err_type
+            or "xlsx" in err_str.lower()
+            or "excel" in err_str.lower()
+        ):
             error_msg = "ExcelError: Unable to read Excel workbook. The file may be corrupted."
         elif "ValueError" in err_type:
             error_msg = f"ValueError: {err_str}"
         else:
-            # If analyze_csv raised a custom ValueError containing one of the friendly strings, use it
+            # Check if analyze_csv raised a custom ValueError with a friendly string
             for friendly_candidate in [
                 "Excel engine (openpyxl) is missing.",
                 "Excel engine (xlrd) is missing.",

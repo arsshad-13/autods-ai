@@ -41,9 +41,6 @@ import joblib
 import numpy as np
 import pandas as pd
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression, LogisticRegression
@@ -68,6 +65,8 @@ from sklearn.model_selection import (
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models.dataset_preprocessing import DatasetPreprocessing
@@ -372,7 +371,7 @@ def _prepare_time_series_features(
     # Step 4: Rolling features
     df, rolling_feature_names = _create_rolling_features(df, target_col, windows=[7])
 
-    # Step 5: Log NaN situation — leading rows will have NaN lags; Pipeline's SimpleImputer handles these
+    # Step 5: Log NaN situation — leading rows will have NaN lags; Pipeline imputes these
     nan_rows = df[lag_feature_names + rolling_feature_names].isna().any(axis=1).sum()
     logger.info(
         "Dataset %s: %d rows have NaN lag/rolling values (insufficient history). "
@@ -545,7 +544,8 @@ def _run_leakage_checks(
             conflict_count = int((conflicting > 1).sum())
             if conflict_count > 0:
                 warnings.append(
-                    f"Detected {conflict_count} set(s) of identical feature rows with conflicting target values."
+                    f"Detected {conflict_count} set(s) of identical feature rows "
+                    "with conflicting target values."
                 )
 
     # 4. Constant features
@@ -640,7 +640,9 @@ def _run_cross_validation(
             }
         try:
             cv = TimeSeriesSplit(n_splits=n_splits)
-            rmse_scores = -cross_val_score(pipeline, X_train, y_train, cv=cv, scoring="neg_root_mean_squared_error")
+            rmse_scores = -cross_val_score(
+                pipeline, X_train, y_train, cv=cv, scoring="neg_root_mean_squared_error"
+            )
             return {
                 "cv_score": float(np.mean(rmse_scores)),
                 "cv_score_std": float(np.std(rmse_scores)),
@@ -666,7 +668,9 @@ def _run_cross_validation(
             }
         try:
             cv = KFold(n_splits=n_splits, shuffle=True, random_state=42)
-            rmse_scores = -cross_val_score(pipeline, X_train, y_train, cv=cv, scoring="neg_root_mean_squared_error")
+            rmse_scores = -cross_val_score(
+                pipeline, X_train, y_train, cv=cv, scoring="neg_root_mean_squared_error"
+            )
             return {
                 "cv_score": float(np.mean(rmse_scores)),
                 "cv_score_std": float(np.std(rmse_scores)),
@@ -737,7 +741,6 @@ def _calculate_comprehensive_evaluation(
         train_acc = float(accuracy_score(y_train, train_preds))
         train_f1 = float(f1_score(y_train, train_preds, average="weighted", zero_division=0))
         test_acc = metrics["Accuracy"]
-        test_f1 = metrics["F1 Score"]
 
         metrics["Train Accuracy"] = train_acc
         metrics["Test Accuracy"] = test_acc
@@ -754,7 +757,9 @@ def _calculate_comprehensive_evaluation(
                 if len(unique_classes) == 2 and probas.shape[1] == 2:
                     roc_auc = float(roc_auc_score(y_test, probas[:, 1]))
                 elif len(unique_classes) > 2 and probas.shape[1] == len(unique_classes):
-                    roc_auc = float(roc_auc_score(y_test, probas, multi_class="ovr", average="weighted"))
+                    roc_auc = float(
+                        roc_auc_score(y_test, probas, multi_class="ovr", average="weighted")
+                    )
             except Exception as e:
                 logger.debug("ROC-AUC computation skipped: %s", e)
                 roc_auc = None
@@ -778,7 +783,6 @@ def _calculate_comprehensive_evaluation(
         eval_details["train_f1"] = train_f1
 
     else:  # Regression or Time Series
-        train_mae = float(mean_absolute_error(y_train, train_preds))
         train_rmse = float(np.sqrt(mean_squared_error(y_train, train_preds)))
         train_r2 = float(r2_score(y_train, train_preds))
 
@@ -968,7 +972,11 @@ async def train_models(
     # 3. Extract datetime column from profile for time series tasks
     datetime_column: Optional[str] = None
     if task_type in ["Forecasting", "Time Series"]:
-        dt_cols = profile.profile_data.get("general", {}).get("column_types", {}).get("datetime", [])
+        dt_cols = (
+            profile.profile_data.get("general", {})
+            .get("column_types", {})
+            .get("datetime", [])
+        )
         if dt_cols:
             datetime_column = dt_cols[0]
         logger.info(
@@ -981,7 +989,11 @@ async def train_models(
     prep_res = await db.execute(prep_stmt)
     preprocessing = prep_res.scalar_one_or_none()
 
-    if not preprocessing or preprocessing.status != "COMPLETED" or not preprocessing.clean_dataset_path:
+    if (
+        not preprocessing
+        or preprocessing.status != "COMPLETED"
+        or not preprocessing.clean_dataset_path
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -1049,6 +1061,11 @@ async def train_models(
     )
 
     # 8. Build the parameter dict for the background task
+    from app.models.user import User
+
+    user_uuid_res = await db.execute(select(User.uuid).where(User.id == user_id))
+    user_uuid_val = user_uuid_res.scalar_one_or_none()
+
     bg_params: Dict[str, Any] = {
         "dataset_id": dataset.id,
         "dataset_uuid": str(dataset.uuid),
@@ -1057,6 +1074,9 @@ async def train_models(
         "datetime_column": datetime_column,
         "clean_path": str(clean_path),
         "placeholder_ids": [r.id for r in placeholder_records],
+        "user_id": user_id,
+        "user_uuid": str(user_uuid_val) if user_uuid_val else None,
+        "preprocessing_actions": preprocessing.actions_applied or [],
     }
 
     return placeholder_records, bg_params
@@ -1074,6 +1094,9 @@ async def run_model_training(
     clean_path: str,
     placeholder_ids: List[int],
     datetime_column: Optional[str] = None,
+    user_id: Optional[int] = None,
+    user_uuid: Optional[str] = None,
+    preprocessing_actions: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
     Async background training entry point.
@@ -1101,6 +1124,9 @@ async def run_model_training(
         clean_path=clean_path,
         placeholder_ids=placeholder_ids,
         datetime_column=datetime_column,
+        user_id=user_id,
+        user_uuid=user_uuid,
+        preprocessing_actions=preprocessing_actions,
     )
 
 
@@ -1117,6 +1143,9 @@ async def _execute_training_pipeline(
     clean_path: str,
     placeholder_ids: List[int],
     datetime_column: Optional[str] = None,
+    user_id: Optional[int] = None,
+    user_uuid: Optional[str] = None,
+    preprocessing_actions: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
     Internal async training orchestrator.
@@ -1243,7 +1272,10 @@ async def _execute_training_pipeline(
             try:
                 ts_frequency = _infer_time_series_frequency(df, dt_col)
                 if ts_frequency is None:
-                    logger.warning("Dataset %s: Could not infer a regular time-series frequency.", dataset_uuid)
+                    logger.warning(
+                        "Dataset %s: Could not infer a regular time-series frequency.",
+                        dataset_uuid,
+                    )
                 last_observed_timestamp = str(df[dt_col].iloc[-1]) if not df.empty else None
 
                 y = df[target_column].copy()
@@ -1291,7 +1323,9 @@ async def _execute_training_pipeline(
 
             # --- Build candidate estimators for Time Series ---
             candidates: Dict[str, Any] = {
-                "Random Forest Regressor": RandomForestRegressor(n_estimators=100, random_state=42),
+                "Random Forest Regressor": RandomForestRegressor(
+                    n_estimators=100, random_state=42, n_jobs=1
+                ),
                 "Decision Tree Regressor": DecisionTreeRegressor(random_state=42),
             }
 
@@ -1311,7 +1345,10 @@ async def _execute_training_pipeline(
                 target_label_mapping = None
                 if y.dtype == object or str(y.dtype) == "category":
                     cat_y = y.astype("category")
-                    target_label_mapping = {str(code): str(label) for code, label in enumerate(cat_y.cat.categories)}
+                    target_label_mapping = {
+                        str(code): str(label)
+                        for code, label in enumerate(cat_y.cat.categories)
+                    }
                     y = cat_y.cat.codes
 
                 X = df.drop(columns=[target_column])
@@ -1368,7 +1405,9 @@ async def _execute_training_pipeline(
 
             candidates = {
                 "Logistic Regression": LogisticRegression(max_iter=1000, random_state=42),
-                "Random Forest": RandomForestClassifier(n_estimators=100, random_state=42),
+                "Random Forest": RandomForestClassifier(
+                    n_estimators=100, random_state=42, n_jobs=1
+                ),
                 "Decision Tree": DecisionTreeClassifier(random_state=42),
             }
 
@@ -1431,7 +1470,9 @@ async def _execute_training_pipeline(
 
             candidates = {
                 "Linear Regression": LinearRegression(),
-                "Random Forest Regressor": RandomForestRegressor(n_estimators=100, random_state=42),
+                "Random Forest Regressor": RandomForestRegressor(
+                    n_estimators=100, random_state=42, n_jobs=1
+                ),
                 "Decision Tree Regressor": DecisionTreeRegressor(random_state=42),
             }
 
@@ -1457,6 +1498,7 @@ async def _execute_training_pipeline(
         train_rows = len(X_train)
         test_rows = len(X_test)
         models_dir = _get_models_dir()
+        trained_payloads: List[Tuple[TrainedModel, Any]] = []
 
         # ----------------------------------------------------------------
         # Train each candidate individually — per-model error isolation
@@ -1531,7 +1573,9 @@ async def _execute_training_pipeline(
                     "cv_method": cv_method_str,
                     "confusion_matrix": eval_details.get("confusion_matrix"),
                     "overfitting_detected": eval_details.get("overfitting_detected", False),
-                    "generalization_status": eval_details.get("generalization_status", "Good Generalization"),
+                    "generalization_status": eval_details.get(
+                        "generalization_status", "Good Generalization"
+                    ),
                     "dataset_size_warning": dataset_size_warning,
                     "leakage_checks": leakage_checks,
                     **split_meta,
@@ -1553,6 +1597,7 @@ async def _execute_training_pipeline(
                 rec.training_duration = dur
                 rec.hyperparameters = estimator.get_params()
                 rec.metadata_info = metadata_info
+                trained_payloads.append((rec, pipeline))
 
                 logger.info(
                     "Trained '%s' for dataset %s in %.2fs — metrics=%s (gen_status=%s)",
@@ -1613,12 +1658,56 @@ async def _execute_training_pipeline(
             )
 
         # ----------------------------------------------------------------
+        # MLflow experiment tracking & candidate registration (non-blocking)
+        # ----------------------------------------------------------------
+        if trained_payloads:
+            from app.services import mlflow_service
+
+            for rec, fitted_pipeline in trained_payloads:
+                mlflow_meta = await asyncio.to_thread(
+                    mlflow_service.track_baseline_model_run_sync,
+                    user_id=user_id,
+                    user_uuid=user_uuid,
+                    dataset_uuid=dataset_uuid,
+                    model_uuid=str(rec.uuid),
+                    algorithm=str(rec.algorithm),
+                    task_type=task_type,
+                    target_column=target_column,
+                    pipeline=fitted_pipeline,
+                    feature_cols=feature_cols,
+                    hyperparameters=dict(rec.hyperparameters or {}),
+                    metrics=dict(rec.metrics or {}),
+                    training_duration=float(rec.training_duration or 0.0),
+                    metadata_info=dict(rec.metadata_info or {}),
+                    preprocessing_actions=preprocessing_actions,
+                    is_best=bool(rec.is_best),
+                )
+                rec.metadata_info = {**(rec.metadata_info or {}), **mlflow_meta}
+
+        # ----------------------------------------------------------------
         # Persist all results
         # ----------------------------------------------------------------
         try:
             await db.commit()
             logger.info("Background training finished for dataset %s.", dataset_uuid)
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Failed to persist training results for dataset %s.", dataset_uuid
             )
+            await db.rollback()
+            try:
+                async with AsyncSessionLocal() as err_db:
+                    err_stmt = select(TrainedModel).where(TrainedModel.id.in_(placeholder_ids))
+                    err_res = await err_db.execute(err_stmt)
+                    for err_rec in err_res.scalars().all():
+                        if err_rec.status in ("PENDING", "RUNNING"):
+                            err_rec.status = "FAILED"
+                            err_rec.error_message = (
+                                f"Failed to persist training results: {str(exc)[:180]}"
+                            )
+                    await err_db.commit()
+            except Exception:
+                logger.exception(
+                    "Failed to mark interrupted training records FAILED for dataset %s.",
+                    dataset_uuid,
+                )

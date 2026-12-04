@@ -1,5 +1,4 @@
 import logging
-import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +11,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models.dataset import Dataset
 from app.models.dataset_preprocessing import DatasetPreprocessing
 from app.models.dataset_profile import DatasetProfile
 from app.services.dataset_service import _resolve_upload_dir, get_dataset
@@ -177,7 +175,10 @@ async def generate_preprocessing_plan(
             "id": "scale_numeric",
             "action": "standard_scaler",
             "recommendation": "StandardScaler (applied during model training)",
-            "reason": "Numeric feature standardization is applied inside the leakage-free training Pipeline.",
+            "reason": (
+                "Numeric feature standardization is applied inside the "
+                "leakage-free training Pipeline."
+            ),
             "affected_columns": numeric_cols,
             "estimated_impact": "Medium"
         })
@@ -296,25 +297,29 @@ async def apply_preprocessing_plan(
                 cols_to_fill = [c for c in cols if c in df.columns]
                 for c in cols_to_fill:
                     df[c] = df[c].fillna(df[c].median())
-                summary_messages.append(f"Filled missing values with median in {len(cols_to_fill)} columns.")
+                summary_messages.append(
+                    f"Filled missing values with median in {len(cols_to_fill)} columns."
+                )
                 actions_applied.append(rec)
-                
+
             # Mode Imputation
             elif action == "mode_imputation":
                 cols_to_fill = [c for c in cols if c in df.columns]
                 for c in cols_to_fill:
                     if not df[c].mode().empty:
                         df[c] = df[c].fillna(df[c].mode()[0])
-                summary_messages.append(f"Filled missing values with mode in {len(cols_to_fill)} columns.")
+                summary_messages.append(
+                    f"Filled missing values with mode in {len(cols_to_fill)} columns."
+                )
                 actions_applied.append(rec)
-                
+
             # Drop Empty Columns
             elif action == "drop_columns":
                 cols_to_drop = [c for c in cols if c in df.columns]
                 df.drop(columns=cols_to_drop, inplace=True)
                 summary_messages.append(f"Dropped {len(cols_to_drop)} empty columns.")
                 actions_applied.append(rec)
-                
+
             # Drop Duplicates
             elif action == "drop_duplicates":
                 before_len = len(df)
@@ -323,15 +328,14 @@ async def apply_preprocessing_plan(
                 dropped = before_len - after_len
                 summary_messages.append(f"Removed {dropped} duplicate rows.")
                 actions_applied.append(rec)
-                
-            # Exclude ID Columns (Optional, maybe just record it for next phase, but we can drop them from ML set)
-            # For preprocessing, if they are excluded, we drop them from the clean dataset
+
+            # Exclude ID Columns (drop them from the clean ML dataset)
             elif action == "exclude_columns":
                 cols_to_drop = [c for c in cols if c in df.columns]
                 df.drop(columns=cols_to_drop, inplace=True)
                 summary_messages.append(f"Excluded {len(cols_to_drop)} ID columns.")
                 actions_applied.append(rec)
-                
+
             # Label Encoding
             elif action == "label_encoding":
                 cols_to_encode = [c for c in cols if c in df.columns]
@@ -339,12 +343,14 @@ async def apply_preprocessing_plan(
                     df[c] = df[c].astype("category").cat.codes
                 summary_messages.append(f"Applied Label Encoding to {len(cols_to_encode)} columns.")
                 actions_applied.append(rec)
-                
+
             # One Hot Encoding
             elif action == "one_hot_encoding":
                 cols_to_encode = [c for c in cols if c in df.columns]
                 df = pd.get_dummies(df, columns=cols_to_encode, drop_first=True)
-                summary_messages.append(f"Applied One Hot Encoding to {len(cols_to_encode)} columns.")
+                summary_messages.append(
+                    f"Applied One Hot Encoding to {len(cols_to_encode)} columns."
+                )
                 actions_applied.append(rec)
                 
             # StandardScaler — DISABLED: Scaling is now applied exclusively inside the
@@ -378,24 +384,31 @@ async def apply_preprocessing_plan(
                     #   1. Sort the dataset chronologically.
                     #   2. Generate lag and rolling-window features.
                     #   3. Identify the forecasting timeline.
-                summary_messages.append(f"Extracted datetime features from {len(cols_to_expand)} columns (original datetime column preserved).")
+                summary_messages.append(
+                    f"Extracted datetime features from {len(cols_to_expand)} columns "
+                    "(original datetime column preserved)."
+                )
                 actions_applied.append(rec)
 
         # Save versioned dataset
         original_stem = Path(dataset.original_filename).stem
-        clean_path = _get_next_versioned_path(_resolve_upload_dir(), original_stem, dataset.extension)
-        
+        clean_path = _get_next_versioned_path(
+            _resolve_upload_dir(), original_stem, dataset.extension
+        )
+
         if dataset.extension == ".csv":
             df.to_csv(clean_path, index=False)
         else:
             df.to_excel(clean_path, index=False)
 
         processing_time = time.time() - start_time
-        
+
         # Calculate mock quality improvement or real
-        quality_before = 70.0 # Could be derived from profile
+        quality_before = 70.0  # Could be derived from profile
         quality_after = min(100.0, quality_before + (len(actions_applied) * 5.0))
-        summary_messages.append(f"Dataset quality improved from {quality_before:.0f}% → {quality_after:.0f}%.")
+        summary_messages.append(
+            f"Dataset quality improved from {quality_before:.0f}% → {quality_after:.0f}%."
+        )
 
         preprocessing.actions_applied = actions_applied
         preprocessing.processing_summary = {
