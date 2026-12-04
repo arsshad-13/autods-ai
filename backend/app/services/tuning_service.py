@@ -221,7 +221,7 @@ def _suggest_decision_tree_regressor(trial: optuna.Trial) -> DecisionTreeRegress
         max_depth=trial.suggest_int("max_depth", 2, 20),
         min_samples_split=trial.suggest_int("min_samples_split", 2, 20),
         min_samples_leaf=trial.suggest_int("min_samples_leaf", 1, 10),
-        criterion=trial.suggest_categorical("dtr_criterion", ["squared_error", "friedman_mse"]),
+        criterion="squared_error",
         random_state=42,
     )
 
@@ -238,7 +238,7 @@ def _suggest_random_forest_regressor(trial: optuna.Trial) -> RandomForestRegress
         min_samples_split=trial.suggest_int("min_samples_split", 2, 20),
         min_samples_leaf=trial.suggest_int("min_samples_leaf", 1, 10),
         max_features=trial.suggest_categorical("max_features", ["sqrt", "log2", 0.5]),
-        criterion=trial.suggest_categorical("rfr_criterion", ["squared_error", "friedman_mse"]),
+        criterion="squared_error",
         random_state=42,
         n_jobs=1,
     )
@@ -477,22 +477,28 @@ def _build_estimator_from_params(algorithm: str, params: Dict[str, Any]) -> Any:
         return LinearRegression()
 
     if algorithm == "Decision Tree Regressor":
+        criterion = params.get("criterion", "squared_error")
+        if criterion == "friedman_mse":
+            criterion = "squared_error"
         return DecisionTreeRegressor(
             max_depth=params.get("max_depth", 5),
             min_samples_split=params.get("min_samples_split", 2),
             min_samples_leaf=params.get("min_samples_leaf", 1),
-            criterion=params.get("criterion", "squared_error"),
+            criterion=criterion,
             random_state=42,
         )
 
     if algorithm == "Random Forest Regressor":
+        criterion = params.get("criterion", "squared_error")
+        if criterion == "friedman_mse":
+            criterion = "squared_error"
         return RandomForestRegressor(
             n_estimators=params.get("n_estimators", 100),
             max_depth=params.get("max_depth"),
             min_samples_split=params.get("min_samples_split", 2),
             min_samples_leaf=params.get("min_samples_leaf", 1),
             max_features=params.get("max_features", "sqrt"),
-            criterion=params.get("criterion", "squared_error"),
+            criterion=criterion,
             random_state=42,
             n_jobs=1,
         )
@@ -528,6 +534,15 @@ def _clean_best_params(raw_params: Dict[str, Any], algorithm: str) -> Dict[str, 
     if algorithm == "Logistic Regression" and has_penalty:
         cleaned["penalty"] = penalty
     if criterion is not None:
+        # ``friedman_mse`` is deprecated in newer scikit-learn releases.
+        # Normalize legacy Optuna trials / persisted parameters to the
+        # canonical equivalent so older tuning records remain loadable.
+        if (
+            algorithm in ("Decision Tree Regressor", "Random Forest Regressor")
+            and criterion == "friedman_mse"
+        ):
+            criterion = "squared_error"
+
         cleaned["criterion"] = criterion
 
     return cleaned

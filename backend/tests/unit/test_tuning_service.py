@@ -40,9 +40,11 @@ def test_search_spaces_and_controlled_parallelism() -> None:
 
     dtr = tuning_service._suggest_decision_tree_regressor(study.ask())
     assert isinstance(dtr, DecisionTreeRegressor)
+    assert dtr.criterion == "squared_error"
 
     rfr = tuning_service._suggest_random_forest_regressor(study.ask())
     assert isinstance(rfr, RandomForestRegressor)
+    assert rfr.criterion == "squared_error"
     assert rfr.n_jobs == 1
     assert rfr.max_features in ("sqrt", "log2", 0.5)
 
@@ -87,21 +89,25 @@ def test_clean_best_params_and_estimator_reconstruction() -> None:
         {"max_depth": 7, "dtr_criterion": "friedman_mse"},
         "Decision Tree Regressor",
     )
+    assert dtr_cleaned["criterion"] == "squared_error"
     dtr_est = tuning_service._build_estimator_from_params("Decision Tree Regressor", dtr_cleaned)
     assert isinstance(dtr_est, DecisionTreeRegressor)
-    assert dtr_est.criterion == "friedman_mse"
+    assert dtr_est.criterion == "squared_error"
 
     rfr_cleaned = tuning_service._clean_best_params(
         {
             "n_estimators": 150,
             "max_depth": 10,
             "max_features": 0.5,
-            "rfr_criterion": "squared_error",
+            # Legacy persisted values must be normalized before reconstruction.
+            "rfr_criterion": "friedman_mse",
         },
         "Random Forest Regressor",
     )
+    assert rfr_cleaned["criterion"] == "squared_error"
     rfr_est = tuning_service._build_estimator_from_params("Random Forest Regressor", rfr_cleaned)
     assert isinstance(rfr_est, RandomForestRegressor)
+    assert rfr_est.criterion == "squared_error"
     assert rfr_est.n_jobs == 1
     assert rfr_est.max_features == 0.5
 
