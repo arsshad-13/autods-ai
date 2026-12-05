@@ -1,6 +1,5 @@
 """Authenticated FastAPI routes for MLflow Model Registry & Alias Governance."""
 
-from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
@@ -20,53 +19,62 @@ from app.schemas.mlflow import (
     RegisteredModelListResponse,
     RegisterModelRequest,
 )
-from app.services import mlflow_service
+from app.services import mlflow_service, promotion_history_service
 
 router = APIRouter(prefix="/registry", tags=["registry"])
 
 
-async def _sync_db_model_alias_metadata(
+async def _attach_promotion_history(
     *,
     db: AsyncSession,
-    model_uuid_str: Optional[str],
     user_id: int,
-    action_resp: AliasActionResponse,
+    detail: RegisteredModelDetail,
+) -> RegisteredModelDetail:
+    """Populate authoritative promotion_history from PostgreSQL for an owned model."""
+    detail.promotion_history = await promotion_history_service.get_promotion_history(
+        db=db,
+        user_id=user_id,
+        registered_model_name=detail.name,
+    )
+    return detail
+
+
+async def _record_promotion_audit_or_500(
+    *,
+    db: AsyncSession,
+    user_id: int,
     acted_by_user_uuid: str,
+    action_resp: AliasActionResponse,
+    model_uuid_str: Optional[str],
 ) -> None:
-    """Update optional promotion audit metadata in TrainedModel.metadata_info when present."""
-    if not model_uuid_str:
-        return
+    """
+    Persist a PostgreSQL promotion audit row after a successful MLflow alias change.
+
+    MLflow and PostgreSQL do not share an atomic transaction; if PostgreSQL fails
+    after MLflow succeeded, raise HTTP 500 with an explicit partial-success message.
+    """
     try:
-        parsed_uuid = UUID(model_uuid_str)
-    except ValueError:
-        return
-
-    stmt = (
-        select(TrainedModel)
-        .join(Dataset, TrainedModel.dataset_id == Dataset.id)
-        .where(TrainedModel.uuid == parsed_uuid, Dataset.user_id == user_id)
-    )
-    rec = (await db.execute(stmt)).scalar_one_or_none()
-    if rec is None:
-        return
-
-    meta = dict(rec.metadata_info or {})
-    meta["mlflow_aliases"] = action_resp.aliases
-    history = list(meta.get("mlflow_promotion_history") or [])
-    history.insert(
-        0,
-        {
-            "alias": action_resp.alias,
-            "version": action_resp.version,
-            "action": action_resp.action,
-            "previous_champion_version": action_resp.previous_champion_version,
-            "acted_by_user_uuid": acted_by_user_uuid,
-            "acted_at": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-    meta["mlflow_promotion_history"] = history[:20]
-    rec.metadata_info = meta
-    await db.commit()
+        await promotion_history_service.record_promotion_event(
+            db=db,
+            user_id=user_id,
+            acted_by_user_uuid=acted_by_user_uuid,
+            registered_model_name=action_resp.model_name,
+            alias=action_resp.alias,
+            version=action_resp.version,
+            action=action_resp.action,
+            previous_champion_version=action_resp.previous_champion_version,
+            model_uuid_str=model_uuid_str,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                f"Alias '{action_resp.alias}' was {action_resp.action} for "
+                f"'{action_resp.model_name}' v{action_resp.version} in MLflow, "
+                "but persisting the promotion audit event in PostgreSQL failed. "
+                "The MLflow alias update was not rolled back."
+            ),
+        ) from exc
 
 
 @router.get(
@@ -138,9 +146,12 @@ async def register_trained_model(
     rec.metadata_info = {**existing_meta, **mlflow_meta}
     await db.commit()
 
-    return await mlflow_service.get_registered_model_detail(
+    detail = await mlflow_service.get_registered_model_detail(
         model_name=str(mlflow_meta["mlflow_registered_model_name"]),
         user_id=int(current_user.id),
+    )
+    return await _attach_promotion_history(
+        db=db, user_id=int(current_user.id), detail=detail
     )
 
 
@@ -152,11 +163,15 @@ async def register_trained_model(
 async def get_registered_model(
     model_name: str,
     current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
 ) -> RegisteredModelDetail:
     """Return details, versions, aliases, and promotion history for an owned model."""
-    return await mlflow_service.get_registered_model_detail(
+    detail = await mlflow_service.get_registered_model_detail(
         model_name=model_name,
         user_id=int(current_user.id),
+    )
+    return await _attach_promotion_history(
+        db=db, user_id=int(current_user.id), detail=detail
     )
 
 
@@ -196,12 +211,12 @@ async def assign_model_alias(
         user_id=int(current_user.id),
         user_uuid=str(current_user.uuid),
     )
-    await _sync_db_model_alias_metadata(
+    await _record_promotion_audit_or_500(
         db=db,
-        model_uuid_str=model_uuid_str,
         user_id=int(current_user.id),
-        action_resp=action_resp,
         acted_by_user_uuid=str(current_user.uuid),
+        action_resp=action_resp,
+        model_uuid_str=model_uuid_str,
     )
     return action_resp
 
@@ -226,11 +241,11 @@ async def remove_model_alias(
         user_id=int(current_user.id),
         user_uuid=str(current_user.uuid),
     )
-    await _sync_db_model_alias_metadata(
+    await _record_promotion_audit_or_500(
         db=db,
-        model_uuid_str=model_uuid_str,
         user_id=int(current_user.id),
-        action_resp=action_resp,
         acted_by_user_uuid=str(current_user.uuid),
+        action_resp=action_resp,
+        model_uuid_str=model_uuid_str,
     )
     return action_resp

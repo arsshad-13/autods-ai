@@ -179,16 +179,28 @@ async def test_end_to_end_mlflow_training_tuning_registry_and_aliases(
     assert promote_resp.status_code == 200
     assert promote_resp.json()["aliases"].get("champion") == latest_version
 
-    # Verify DB metadata & promotion history persisted on model record
+    # Verify TrainedModel.metadata_info no longer receives RMW alias/promotion writes
+    # and PostgreSQL /registry detail exposes authoritative promotion history.
     model_after_promote = (
         await async_client.get(
             f"/api/v1/datasets/{dataset.uuid}/models/{rf_model.uuid}",
             headers=auth_headers,
         )
     ).json()
-    assert model_after_promote["metadata_info"]["mlflow_aliases"]["champion"] == latest_version
+    assert "mlflow_aliases" not in model_after_promote["metadata_info"]
+    assert "mlflow_promotion_history" not in model_after_promote["metadata_info"]
 
-    # Explicit register endpoint registers an additional version
+    detail_after_promote = (
+        await async_client.get(f"/api/v1/registry/models/{reg_name}", headers=auth_headers)
+    ).json()
+    assert detail_after_promote["champion_version"] == latest_version
+    assert detail_after_promote["aliases"].get("champion") == latest_version
+    assert len(detail_after_promote["promotion_history"]) == 1
+    assert detail_after_promote["promotion_history"][0]["action"] == "assigned"
+    assert detail_after_promote["promotion_history"][0]["alias"] == "champion"
+    assert detail_after_promote["promotion_history"][0]["version"] == latest_version
+
+    # Explicit register endpoint registers an additional version and preserves PG history
     explicit_reg_resp = await async_client.post(
         "/api/v1/registry/models/register",
         json={"model_uuid": str(rf_model.uuid)},
@@ -196,6 +208,7 @@ async def test_end_to_end_mlflow_training_tuning_registry_and_aliases(
     )
     assert explicit_reg_resp.status_code == 201
     assert len(explicit_reg_resp.json()["versions"]) >= len(reg_detail["versions"]) + 1
+    assert len(explicit_reg_resp.json()["promotion_history"]) == 1
 
     # Remove champion alias
     del_resp = await async_client.delete(
@@ -204,6 +217,13 @@ async def test_end_to_end_mlflow_training_tuning_registry_and_aliases(
     )
     assert del_resp.status_code == 200
     assert "champion" not in del_resp.json()["aliases"]
+
+    detail_after_delete = (
+        await async_client.get(f"/api/v1/registry/models/{reg_name}", headers=auth_headers)
+    ).json()
+    assert len(detail_after_delete["promotion_history"]) == 2
+    assert detail_after_delete["promotion_history"][0]["action"] == "removed"
+    assert detail_after_delete["promotion_history"][1]["action"] == "assigned"
 
     # 5. Existing joblib prediction pipeline remains intact
     pred_resp = await async_client.post(

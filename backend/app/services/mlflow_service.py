@@ -50,7 +50,6 @@ from app.schemas.mlflow import (
     ExperimentSummary,
     ModelVersionInfo,
     ModelVersionListResponse,
-    PromotionEvent,
     RegisteredModelDetail,
     RegisteredModelListResponse,
     RegisteredModelSummary,
@@ -257,12 +256,19 @@ def _get_or_create_experiment(client: MlflowClient, experiment_name: str) -> str
         raise
 
 
+def _is_classification_task(task_type: Optional[str]) -> bool:
+    """Return whether a task label represents classification, regardless of casing."""
+    return str(task_type or "").strip().casefold() in {"classification", "classifier"}
+
+
 def _normalize_metrics(task_type: str, metrics: Optional[Dict[str, Any]]) -> Dict[str, float]:
     """Normalize AutoDS metrics dictionaries into canonical numerical MLflow metric names."""
     if not metrics:
         return {}
     mapping = (
-        _CLASSIFICATION_METRIC_MAP if task_type == "Classification" else _REGRESSION_METRIC_MAP
+        _CLASSIFICATION_METRIC_MAP
+        if _is_classification_task(task_type)
+        else _REGRESSION_METRIC_MAP
     )
     normalized: Dict[str, float] = {}
     for raw_key, raw_val in metrics.items():
@@ -280,7 +286,7 @@ def _normalize_metrics(task_type: str, metrics: Optional[Dict[str, Any]]) -> Dic
 def _build_schema_only_signature(feature_cols: List[str], task_type: str) -> ModelSignature:
     """Construct an MLflow ModelSignature from column names/types without inspecting raw rows."""
     input_schema = Schema([ColSpec(DataType.double, str(col)) for col in feature_cols])
-    out_type = DataType.long if task_type == "Classification" else DataType.double
+    out_type = DataType.long if _is_classification_task(task_type) else DataType.double
     output_schema = Schema([ColSpec(out_type)])
     return ModelSignature(inputs=input_schema, outputs=output_schema)
 
@@ -334,21 +340,52 @@ def _ensure_registered_model(
     tags: Dict[str, str],
     description: str,
 ) -> RegisteredModel:
-    """Fetch or create a RegisteredModel with ownership and lineage tags."""
+    """
+    Fetch or create a registered model without permitting ownership takeover.
+
+    Existing models must already carry the expected autods.user_id tag. Missing
+    ownership metadata is treated as unowned and rejected (fail closed).
+    """
+    expected_owner = str(tags.get("autods.user_id") or "").strip()
+    if not expected_owner:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Registered model not found.",
+        )
+
     try:
         model = client.get_registered_model(registered_name)
-        for k, v in tags.items():
-            client.set_registered_model_tag(registered_name, k, str(v))
-        return model
-    except MlflowException:
+    except MlflowException as exc:
+        # Do not treat connectivity, permission, or server errors as "not found".
+        if getattr(exc, "error_code", None) != "RESOURCE_DOES_NOT_EXIST":
+            raise
+
         try:
             return client.create_registered_model(
                 name=registered_name,
-                tags={k: str(v) for k, v in tags.items()},
+                tags={key: str(value) for key, value in tags.items()},
                 description=description,
             )
         except MlflowException:
-            return client.get_registered_model(registered_name)
+            # A concurrent request may have created the name. Fetch it and
+            # perform the same ownership check; never assume it is ours.
+            model = client.get_registered_model(registered_name)
+
+    existing_tags = dict(model.tags or {})
+    existing_owner = str(existing_tags.get("autods.user_id") or "").strip()
+    if existing_owner != expected_owner:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Registered model not found.",
+        )
+
+    # Never rewrite the canonical ownership tag after the model exists.
+    for key, value in tags.items():
+        if key == "autods.user_id":
+            continue
+        client.set_registered_model_tag(registered_name, key, str(value))
+
+    return model
 
 
 def _register_version_as_candidate(
@@ -902,9 +939,7 @@ class OptunaMLflowTracker:
                 model_uri = f"models:/{reg_name}/{registered_version}"
             else:
                 # Retain baseline: register baseline artifact if no registry version exists yet
-                existing_versions = list(
-                    self.client.search_model_versions(f"name='{reg_name}'")
-                )
+                existing_versions = _fetch_all_model_versions(self.client, reg_name)
                 if (
                     not existing_versions
                     and baseline_model_path
@@ -1140,17 +1175,23 @@ def _list_experiments_sync(user_id: int) -> ExperimentListResponse:
 
         best_metric_name: Optional[str] = None
         best_metric_value: Optional[float] = None
-        is_cls = "classification" in str(exp.name).lower()
+        is_cls = "classification" in str(exp.name).casefold()
         metric_key = "f1_score" if is_cls else "rmse"
-        candidate_vals = [
-            float(r.data.metrics[metric_key])
-            for r in top_level_runs
-            if metric_key in (r.data.metrics or {})
-            and _safe_float(r.data.metrics[metric_key]) is not None
-        ]
-        if candidate_vals:
-            best_metric_name = metric_key
-            best_metric_value = max(candidate_vals) if is_cls else min(candidate_vals)
+        metric_candidates: List[Tuple[str, float]] = []
+        for run in top_level_runs:
+            run_metrics = run.data.metrics or {}
+            # Include both baseline metrics and the tuned holdout metric logged by
+            # Optuna parent runs. Keep the winning key so the UI can identify its source.
+            for candidate_key in (metric_key, f"tuned_{metric_key}"):
+                candidate_value = _safe_float(run_metrics.get(candidate_key))
+                if candidate_value is not None:
+                    metric_candidates.append((candidate_key, candidate_value))
+        if metric_candidates:
+            best_metric_name, best_metric_value = (
+                max(metric_candidates, key=lambda item: item[1])
+                if is_cls
+                else min(metric_candidates, key=lambda item: item[1])
+            )
 
         summaries.append(
             ExperimentSummary(
@@ -1369,31 +1410,48 @@ def _version_to_schema(mv: ModelVersion, alias_map: Dict[str, str]) -> ModelVers
     )
 
 
-def _extract_promotion_history(tags: Dict[str, str]) -> List[PromotionEvent]:
-    raw = tags.get("autods.promotion_history")
-    if not raw:
-        return []
-    try:
-        items = json.loads(raw)
-        if isinstance(items, list):
-            return [PromotionEvent.model_validate(item) for item in items]
-    except Exception:
-        return []
-    return []
-
-
-def _append_promotion_event(
+def _fetch_all_registered_models(
+    client: MlflowClient,
     *,
+    filter_string: Optional[str] = None,
+    page_size: int = 500,
+) -> List[RegisteredModel]:
+    """Fetch every matching registered model using MLflow's page-token API."""
+    models: List[RegisteredModel] = []
+    page_token: Optional[str] = None
+    while True:
+        page = client.search_registered_models(
+            filter_string=filter_string,
+            max_results=page_size,
+            page_token=page_token,
+        )
+        models.extend(page)
+        page_token = getattr(page, "token", None)
+        if not page_token:
+            break
+    return models
+
+
+def _fetch_all_model_versions(
     client: MlflowClient,
     model_name: str,
-    existing_tags: Dict[str, str],
-    event: PromotionEvent,
-) -> None:
-    history = _extract_promotion_history(existing_tags)
-    history.insert(0, event)
-    # Keep last 20 events inside MLflow tag limit cleanly
-    trimmed = [e.model_dump() for e in history[:20]]
-    client.set_registered_model_tag(model_name, "autods.promotion_history", json.dumps(trimmed))
+    *,
+    page_size: int = 500,
+) -> List[ModelVersion]:
+    """Fetch every version for one registered model using MLflow pagination."""
+    versions: List[ModelVersion] = []
+    page_token: Optional[str] = None
+    while True:
+        page = client.search_model_versions(
+            filter_string=f"name='{model_name}'",
+            max_results=page_size,
+            page_token=page_token,
+        )
+        versions.extend(page)
+        page_token = getattr(page, "token", None)
+        if not page_token:
+            break
+    return versions
 
 
 def _list_registered_models_sync(user_id: int) -> RegisteredModelListResponse:
@@ -1407,11 +1465,9 @@ def _list_registered_models_sync(user_id: int) -> RegisteredModelListResponse:
         )
     try:
         client = _create_client()
-        raw_models = list(
-            client.search_registered_models(
-                filter_string=f"tags.`autods.user_id` = '{int(user_id)}'",
-                max_results=500,
-            )
+        raw_models = _fetch_all_registered_models(
+            client,
+            filter_string=f"tags.`autods.user_id` = '{int(user_id)}'",
         )
     except Exception as exc:
         return RegisteredModelListResponse(
@@ -1428,7 +1484,7 @@ def _list_registered_models_sync(user_id: int) -> RegisteredModelListResponse:
         if tags.get("autods.user_id") != str(user_id):
             continue
         aliases = {str(k): str(v) for k, v in (getattr(rm_detail, "aliases", None) or {}).items()}
-        versions = list(client.search_model_versions(f"name='{rm_detail.name}'"))
+        versions = _fetch_all_model_versions(client, str(rm_detail.name))
         versions.sort(key=lambda v: int(v.version), reverse=True)
         latest_mv = versions[0] if versions else None
         champion_v = aliases.get("champion")
@@ -1481,10 +1537,9 @@ def _get_registered_model_detail_sync(model_name: str, user_id: int) -> Register
         )
 
     aliases = {str(k): str(v) for k, v in (getattr(rm, "aliases", None) or {}).items()}
-    raw_versions = list(client.search_model_versions(f"name='{model_name}'"))
+    raw_versions = _fetch_all_model_versions(client, model_name)
     raw_versions.sort(key=lambda v: int(v.version), reverse=True)
     versions = [_version_to_schema(mv, aliases) for mv in raw_versions]
-    history = _extract_promotion_history(tags)
 
     return RegisteredModelDetail(
         name=str(rm.name),
@@ -1503,7 +1558,7 @@ def _get_registered_model_detail_sync(model_name: str, user_id: int) -> Register
         creation_timestamp=_ms_to_iso(rm.creation_timestamp),
         last_updated_timestamp=_ms_to_iso(rm.last_updated_timestamp),
         versions=versions,
-        promotion_history=history,
+        promotion_history=[],
     )
 
 
@@ -1562,16 +1617,6 @@ def _assign_alias_sync(
     previous_champion = existing_aliases.get("champion")
 
     client.set_registered_model_alias(model_name, normalized_alias, str(version))
-
-    event = PromotionEvent(
-        alias=normalized_alias,
-        version=str(version),
-        previous_champion_version=previous_champion if normalized_alias == "champion" else None,
-        action="assigned",
-        acted_by_user_uuid=str(user_uuid),
-        acted_at=datetime.now(timezone.utc).isoformat(),
-    )
-    _append_promotion_event(client=client, model_name=model_name, existing_tags=tags, event=event)
 
     updated_rm = client.get_registered_model(model_name)
     updated_aliases = {
@@ -1635,16 +1680,6 @@ def _delete_alias_sync(
         )
 
     client.delete_registered_model_alias(model_name, normalized_alias)
-
-    event = PromotionEvent(
-        alias=normalized_alias,
-        version=str(version),
-        previous_champion_version=str(version) if normalized_alias == "champion" else None,
-        action="removed",
-        acted_by_user_uuid=str(user_uuid),
-        acted_at=datetime.now(timezone.utc).isoformat(),
-    )
-    _append_promotion_event(client=client, model_name=model_name, existing_tags=tags, event=event)
 
     updated_rm = client.get_registered_model(model_name)
     updated_aliases = {
@@ -1737,8 +1772,30 @@ def _register_existing_model_sync(
         )
         client.set_terminated(run_id, status="FINISHED")
     else:
-        # Ensure artifact exists under existing run_id
-        existing_artifacts = [a.path for a in client.list_artifacts(run_id)]
+        # Verify the existing run's ownership and lineage before accessing any
+        # artifacts or using it as the source of a registered model version.
+        try:
+            existing_run = client.get_run(run_id)
+        except MlflowException:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="MLflow run not found.",
+            )
+
+        run_tags = dict(existing_run.data.tags or {})
+        expected_lineage = {
+            "autods.user_id": str(user_id),
+            "autods.dataset_uuid": str(dataset_uuid),
+            "autods.model_uuid": str(model_uuid),
+        }
+        if any(run_tags.get(key) != value for key, value in expected_lineage.items()):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="MLflow run not found.",
+            )
+
+        # Artifact access is permitted only after all ownership/lineage checks.
+        existing_artifacts = [artifact.path for artifact in client.list_artifacts(run_id)]
         if "model" in existing_artifacts:
             source_uri = f"runs:/{run_id}/model"
         else:

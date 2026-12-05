@@ -1,3 +1,4 @@
+
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,7 +22,7 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "storage/uploads"
     MAX_UPLOAD_SIZE_MB: int = 100
 
-    # MLflow Settings (Phase 8)
+    # MLflow Settings
     MLFLOW_ENABLED: bool = False
     MLFLOW_TRACKING_URI: str = "http://127.0.0.1:5000"
     MLFLOW_TRACKING_PORT: int = 5000
@@ -38,7 +39,12 @@ class Settings(BaseSettings):
     )
 
 
-@lru_cache
+@lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    return Settings()
+    """
+    Return cached application settings.
 
+    DATABASE_URL is intentionally required and is loaded by Pydantic
+    from the environment or the configured .env file.
+    """
+    return Settings()  # type: ignore[call-arg]

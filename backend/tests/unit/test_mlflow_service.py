@@ -77,6 +77,10 @@ def test_metric_normalization_and_secret_sanitization() -> None:
     )
     assert reg_norm == {"rmse": 1.25, "mae": 0.85, "r2": 0.88}
 
+    for task_label in ("classification", "CLASSIFICATION", " Classification "):
+        normalized = mlflow_service._normalize_metrics(task_label, {"F1 Score": 0.91})
+        assert normalized == {"f1_score": 0.91}
+
     cleaned = mlflow_service._sanitize_text("postgresql+psycopg2://postgres:mysecret@localhost:5433/db")
     assert "mysecret" not in cleaned
     assert "postgres:***@" in cleaned
@@ -333,7 +337,7 @@ def test_full_mlflow_tracking_and_registry_alias_lifecycle(
         )
     assert exc_info.value.status_code == 400
 
-    # Assign champion alias explicitly
+    # Assign champion alias explicitly (must NOT store promotion_history on MLflow tag)
     promote_resp, _ = mlflow_service._assign_alias_sync(
         model_name=reg_name,
         version="2",
@@ -346,7 +350,10 @@ def test_full_mlflow_tracking_and_registry_alias_lifecycle(
     assert champion is not None
     assert champion.version == "2"
 
-    # Remove champion alias
+    rm_after_assign = mlflow.tracking.MlflowClient(tracking_uri=uri).get_registered_model(reg_name)
+    assert "autods.promotion_history" not in (rm_after_assign.tags or {})
+
+    # Remove champion alias (must NOT store promotion_history on MLflow tag)
     remove_resp, _ = mlflow_service._delete_alias_sync(
         model_name=reg_name,
         version="2",
@@ -356,6 +363,9 @@ def test_full_mlflow_tracking_and_registry_alias_lifecycle(
     )
     assert "champion" not in remove_resp.aliases
     assert mlflow_service.get_champion_model_version_sync(reg_name, user_id=10) is None
+
+    rm_after_remove = mlflow.tracking.MlflowClient(tracking_uri=uri).get_registered_model(reg_name)
+    assert "autods.promotion_history" not in (rm_after_remove.tags or {})
 
 
 def test_optuna_finalize_failure_closes_parent_run(
@@ -382,3 +392,268 @@ def test_optuna_finalize_failure_closes_parent_run(
     closed_run = client.get_run(tracker.parent_run_id)
     assert closed_run.info.status == "FAILED"
     assert closed_run.data.tags.get("autods.error") == "Simulated Optuna crash"
+
+def test_registered_model_and_version_pagination_helpers() -> None:
+    """Both registry listing helpers follow page tokens until the final page."""
+    class Page(list):
+        def __init__(self, values, token):
+            super().__init__(values)
+            self.token = token
+
+    client = MagicMock()
+    model_page_one = Page([MagicMock(name="model-1")], "models-page-2")
+    model_page_two = Page([MagicMock(name="model-2")], None)
+    client.search_registered_models.side_effect = [model_page_one, model_page_two]
+
+    models = mlflow_service._fetch_all_registered_models(client, filter_string="x = 'y'")
+    assert models == model_page_one + model_page_two
+    assert client.search_registered_models.call_count == 2
+    assert client.search_registered_models.call_args_list[1].kwargs["page_token"] == "models-page-2"
+
+    version_page_one = Page([MagicMock(version="1")], "versions-page-2")
+    version_page_two = Page([MagicMock(version="2")], None)
+    client.search_model_versions.side_effect = [version_page_one, version_page_two]
+
+    versions = mlflow_service._fetch_all_model_versions(client, "example_model")
+    assert versions == version_page_one + version_page_two
+    assert client.search_model_versions.call_count == 2
+    assert client.search_model_versions.call_args_list[1].kwargs["page_token"] == "versions-page-2"
+
+
+def test_run_summary_prefers_best_tuned_classification_metric() -> None:
+    """Optuna parent run summaries expose tuned metrics as eligible best metrics."""
+    run = MagicMock()
+    run.info.run_id = "run-tuned"
+    run.info.experiment_id = "exp-classification"
+    run.info.run_name = "tuning-run"
+    run.info.status = "FINISHED"
+    run.info.start_time = 1_000
+    run.info.end_time = 2_000
+    run.info.artifact_uri = None
+    run.data.tags = {"autods.run_kind": "optuna_tuning", "autods.task_type": "Classification"}
+    run.data.metrics = {"f1_score": 0.71, "tuned_f1_score": 0.84, "best_cv_score": 0.80}
+
+    summary = mlflow_service._run_to_summary(run)
+    assert summary.primary_metric_name == "best_cv_score"
+    assert summary.primary_metric_value == 0.80
+    assert summary.metrics["tuned_f1_score"] == 0.84
+
+
+def test_experiment_summary_includes_tuned_metric_candidates() -> None:
+    """Experiment best metric considers tuned holdout metrics as well as baseline metrics."""
+    baseline = MagicMock()
+    baseline.data.tags = {
+        "autods.run_kind": "baseline_training",
+        "autods.algorithm": "Logistic Regression",
+        "autods.dataset_uuid": "dataset-1",
+    }
+    baseline.data.metrics = {"f1_score": 0.72}
+    baseline.info.start_time = 2_000
+    baseline.info.status = "FINISHED"
+
+    tuning = MagicMock()
+    tuning.data.tags = {
+        "autods.run_kind": "optuna_tuning",
+        "autods.algorithm": "Logistic Regression",
+        "autods.dataset_uuid": "dataset-1",
+    }
+    tuning.data.metrics = {"f1_score": 0.72, "tuned_f1_score": 0.86}
+    tuning.info.start_time = 1_000
+    tuning.info.status = "FINISHED"
+
+    experiment = MagicMock()
+    experiment.name = "autods_unit-classification"
+    experiment.experiment_id = "exp-1"
+    experiment.lifecycle_stage = "active"
+    experiment.tags = {}
+
+    client = MagicMock()
+    client.search_experiments.return_value = [experiment]
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(mlflow_service, "_create_client", lambda: client)
+        monkeypatch.setattr(
+            mlflow_service,
+            "_fetch_all_user_runs_for_experiment",
+            lambda *_args, **_kwargs: [baseline, tuning],
+        )
+        settings = get_settings()
+        monkeypatch.setattr(settings, "MLFLOW_ENABLED", True)
+        monkeypatch.setattr(settings, "MLFLOW_TRACKING_URI", "sqlite:///unused.db")
+        monkeypatch.setattr(settings, "MLFLOW_EXPERIMENT_PREFIX", "autods_unit")
+        response = mlflow_service._list_experiments_sync(user_id=10)
+    finally:
+        monkeypatch.undo()
+
+    assert response.mlflow_available is True
+    assert len(response.experiments) == 1
+    assert response.experiments[0].best_metric_name == "tuned_f1_score"
+    assert response.experiments[0].best_metric_value == 0.86
+
+
+def test_registered_model_ownership_cannot_be_overwritten(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An existing registered model cannot be claimed by another user."""
+    uri = _configure_temp_mlflow(tmp_path, monkeypatch)
+    client = mlflow.tracking.MlflowClient(tracking_uri=uri)
+    client.create_registered_model(
+        name="protected_model",
+        tags={
+            "autods.user_id": "10",
+            "autods.user_uuid": "user-uuid-10",
+        },
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        mlflow_service._ensure_registered_model(
+            client=client,
+            registered_name="protected_model",
+            tags={
+                "autods.user_id": "20",
+                "autods.user_uuid": "user-uuid-20",
+            },
+            description="Unauthorized registration",
+        )
+
+    assert exc_info.value.status_code == 404
+    stored_model = client.get_registered_model("protected_model")
+    assert stored_model.tags["autods.user_id"] == "10"
+    assert stored_model.tags["autods.user_uuid"] == "user-uuid-10"
+
+
+def test_registered_model_without_owner_is_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A registered model without ownership metadata cannot be claimed."""
+    uri = _configure_temp_mlflow(tmp_path, monkeypatch)
+    client = mlflow.tracking.MlflowClient(tracking_uri=uri)
+    client.create_registered_model(name="unowned_model")
+
+    with pytest.raises(HTTPException) as exc_info:
+        mlflow_service._ensure_registered_model(
+            client=client,
+            registered_name="unowned_model",
+            tags={"autods.user_id": "10"},
+            description="Ownership validation",
+        )
+
+    assert exc_info.value.status_code == 404
+    stored_model = client.get_registered_model("unowned_model")
+    assert "autods.user_id" not in stored_model.tags
+
+
+@pytest.mark.parametrize(
+    ("run_owner", "run_dataset", "run_model"),
+    [
+        ("20", "ds-uuid-1", "model-uuid-1"),
+        ("10", "another-dataset", "model-uuid-1"),
+        ("10", "ds-uuid-1", "another-model"),
+        ("", "ds-uuid-1", "model-uuid-1"),
+    ],
+)
+def test_existing_run_rejects_incorrect_ownership_or_lineage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_owner: str,
+    run_dataset: str,
+    run_model: str,
+) -> None:
+    """Existing runs must match the user, dataset, and model before artifact access."""
+    uri = _configure_temp_mlflow(tmp_path, monkeypatch)
+    client = mlflow.tracking.MlflowClient(tracking_uri=uri)
+    experiment_id = client.create_experiment("ownership_validation")
+    run = client.create_run(
+        experiment_id=experiment_id,
+        tags={
+            "autods.user_id": run_owner,
+            "autods.dataset_uuid": run_dataset,
+            "autods.model_uuid": run_model,
+        },
+    )
+
+    model_path = tmp_path / "model.joblib"
+    joblib.dump(_build_fitted_pipeline(), model_path)
+
+    with pytest.raises(HTTPException) as exc_info:
+        mlflow_service._register_existing_model_sync(
+            user_id=10,
+            user_uuid="user-uuid-10",
+            dataset_uuid="ds-uuid-1",
+            model_uuid="model-uuid-1",
+            algorithm="Logistic Regression",
+            task_type="Classification",
+            target_column="approved",
+            model_path=str(model_path),
+            feature_cols=["f1", "f2"],
+            metrics={"Accuracy": 0.9},
+            hyperparameters={"C": 1.0},
+            existing_run_id=run.info.run_id,
+        )
+
+    assert exc_info.value.status_code == 404
+    expected_name = mlflow_service.build_registered_model_name(
+        "Classification", "Logistic Regression", "model-uuid-1"
+    )
+    with pytest.raises(mlflow.exceptions.MlflowException):
+        client.get_registered_model(expected_name)
+
+
+def test_existing_run_with_matching_owner_and_lineage_can_be_registered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A legitimately owned run with the expected artifact remains registrable."""
+    uri = _configure_temp_mlflow(tmp_path, monkeypatch)
+    client = mlflow.tracking.MlflowClient(tracking_uri=uri)
+    experiment_id = client.create_experiment(
+        mlflow_service.get_experiment_name("Classification")
+    )
+    run = client.create_run(
+        experiment_id=experiment_id,
+        tags={
+            "autods.user_id": "10",
+            "autods.user_uuid": "user-uuid-10",
+            "autods.dataset_uuid": "ds-uuid-1",
+            "autods.model_uuid": "model-uuid-1",
+        },
+    )
+
+    pipeline = _build_fitted_pipeline()
+    mlflow_service._log_fitted_sklearn_pipeline(
+        client=client,
+        run_id=run.info.run_id,
+        pipeline=pipeline,
+        feature_cols=["f1", "f2"],
+        task_type="Classification",
+        algorithm="Logistic Regression",
+        model_metadata={
+            "model_uuid": "model-uuid-1",
+            "dataset_uuid": "ds-uuid-1",
+        },
+    )
+
+    model_path = tmp_path / "owned_model.joblib"
+    joblib.dump(pipeline, model_path)
+
+    result = mlflow_service._register_existing_model_sync(
+        user_id=10,
+        user_uuid="user-uuid-10",
+        dataset_uuid="ds-uuid-1",
+        model_uuid="model-uuid-1",
+        algorithm="Logistic Regression",
+        task_type="Classification",
+        target_column="approved",
+        model_path=str(model_path),
+        feature_cols=["f1", "f2"],
+        metrics={"Accuracy": 0.9},
+        hyperparameters={"C": 1.0},
+        existing_run_id=run.info.run_id,
+    )
+
+    assert result["mlflow_tracking_status"] == "logged"
+    assert result["mlflow_model_version"] == "1"
+    registered = client.get_registered_model(result["mlflow_registered_model_name"])
+    assert registered.tags["autods.user_id"] == "10"
